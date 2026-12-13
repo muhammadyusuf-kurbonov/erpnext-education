@@ -1,0 +1,148 @@
+# Local stack for the ERPNext + Education image (adapted from frappe_docker/pwd.yml).
+#   docker compose -f compose.local.yaml up -d      # pulls the image from GHCR (or ./build.sh first)
+#   open http://localhost:8090  (Administrator / admin)
+# Override the image with IMAGE=..., the port with HTTP_PORT=..., the site with SITE=...
+# Reset everything (deletes all data): docker compose -f compose.local.yaml down -v
+name: academy
+
+x-image: &image
+  image: ${IMAGE:-ghcr.io/muhammadyusuf-kurbonov/erpnext-education:version-16}
+  # Uses a locally built image if there is one, otherwise pulls it from GHCR.
+  pull_policy: missing
+  networks: [frappe_network]
+
+x-bench: &bench
+  <<: *image
+  restart: on-failure
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+  environment:
+    FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+    FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
+
+services:
+  configurator:
+    <<: *image
+    restart: "no"
+    entrypoint: [bash, -c]
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_host db;
+        bench set-config -gp db_port 3306;
+        bench set-config -g redis_cache redis://redis-cache:6379;
+        bench set-config -g redis_queue redis://redis-queue:6379;
+        bench set-config -g redis_socketio redis://redis-queue:6379;
+        bench set-config -gp socketio_port 9000;
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+
+  create-site:
+    <<: *image
+    restart: "no"
+    entrypoint: [bash, -c]
+    # v16 only: PlutoPrint renders ERPNext's standard (Jinja/HTML) print formats without a
+    # browser or wkhtmltopdf; formats built in the Print Format Builder can pick Typst.
+    command:
+      - >
+        set -e;
+        wait-for-it -t 120 db:3306;
+        wait-for-it -t 120 redis-cache:6379;
+        wait-for-it -t 120 redis-queue:6379;
+        if [ -d sites/${SITE:-academy.localhost} ]; then echo "Site ${SITE:-academy.localhost} already exists"; exit 0; fi;
+        bench new-site --mariadb-user-host-login-scope='%' --admin-password=admin
+        --db-root-username=root --db-root-password=admin
+        --install-app erpnext --install-app education --set-default ${SITE:-academy.localhost};
+        if grep -q PlutoPrint apps/frappe/frappe/printing/doctype/print_settings/print_settings.json; then
+        bench --site ${SITE:-academy.localhost} execute frappe.db.set_single_value --args '["Print Settings", "pdf_generator", "PlutoPrint"]';
+        fi;
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+
+  backend:
+    <<: *bench
+
+  frontend:
+    <<: *bench
+    command: [nginx-entrypoint.sh]
+    environment:
+      BACKEND: backend:8000
+      FRAPPE_SITE_NAME_HEADER: ${SITE:-academy.localhost}
+      SOCKETIO: websocket:9000
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: 120
+      CLIENT_MAX_BODY_SIZE: 50m
+    depends_on: [backend, websocket]
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8090}:8080"
+
+  websocket:
+    <<: *bench
+    command: [node, /home/frappe/frappe-bench/apps/frappe/socketio.js]
+
+  queue-long:
+    <<: *bench
+    command: [bench, worker, --queue, "long,default,short"]
+
+  queue-short:
+    <<: *bench
+    command: [bench, worker, --queue, "short,default"]
+
+  scheduler:
+    <<: *bench
+    command: [bench, schedule]
+
+  db:
+    image: mariadb:11.8
+    networks: [frappe_network]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 5s
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+    environment:
+      MYSQL_ROOT_PASSWORD: admin
+      MARIADB_ROOT_PASSWORD: admin
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis-queue:
+    image: redis:6.2-alpine
+    networks: [frappe_network]
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+
+  redis-cache:
+    image: redis:6.2-alpine
+    networks: [frappe_network]
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  redis-queue-data:
+  sites:
+  logs:
+
+networks:
+  frappe_network:

@@ -1,0 +1,267 @@
+# ERPNext v16 + Frappe Education for Dokploy (service type: Docker Compose, not Stack).
+# The image is public on GHCR (built by .github/workflows/build.yml), so no registry login is needed.
+# Environment tab: SITE_NAME, ADMIN_PASSWORD, DB_ROOT_PASSWORD, ENABLE_DB=1 (bundled MariaDB),
+# CONFIGURE=1 and CREATE_SITE=1 on the first deploy. Domain: service "frontend", port 8080.
+# Every deploy runs `bench migrate` first (MIGRATE=0 skips it); app services start only after it succeeds.
+# REDIS_VERSION / MARIADB_VERSION default to 8.6 / 11.8 (what frappe_docker uses). Both upgrades are one-way:
+# older versions can't read the newer data files.
+
+x-custom-image: &custom_image
+  image: ${IMAGE_NAME:-ghcr.io/muhammadyusuf-kurbonov/erpnext-education}:${VERSION:-version-16}
+  pull_policy: ${PULL_POLICY:-always}
+  deploy:
+    restart_policy:
+      condition: always
+
+x-sites-volume: &sites_volume
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+
+x-after-migration: &after_migration
+  depends_on:
+    migration:
+      condition: service_completed_successfully
+      required: true
+
+x-wait-redis-queue: &wait_redis_queue
+  healthcheck:
+    test: [CMD, wait-for-it, "redis-queue:6379"]
+    interval: 2s
+    timeout: 10s
+    retries: 30
+
+services:
+  erp-backend:
+    <<: [*custom_image, *sites_volume, *after_migration]
+    environment:
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+      GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
+      # Let gunicorn take the scheme from frontend's X-Forwarded-Proto (it only trusts
+      # 127.0.0.1 by default), so Frappe builds https:// URLs. Port 8000 is not published.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
+    healthcheck:
+      test: [CMD, wait-for-it, "0.0.0.0:8000"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+
+  frontend:
+    <<: [*custom_image, *sites_volume]
+    command: [nginx-entrypoint.sh]
+    depends_on:
+      erp-backend:
+        condition: service_started
+        required: true
+      websocket:
+        condition: service_started
+        required: true
+    environment:
+      BACKEND: erp-backend:8000
+      SOCKETIO: websocket:9000
+      # Frappe picks the site from this header; set it to SITE_NAME if the domain differs.
+      FRAPPE_SITE_NAME_HEADER: ${FRAPPE_SITE_NAME_HEADER:-$$host}
+      # Traefik terminates TLS; trust its X-Forwarded-Proto so Frappe builds https:// URLs
+      # (OAuth/MCP discovery). Safe because frontend publishes no ports.
+      TRUST_UPSTREAM_FORWARDED_PROTO: ${TRUST_UPSTREAM_FORWARDED_PROTO:-on}
+      UPSTREAM_REAL_IP_ADDRESS: ${UPSTREAM_REAL_IP_ADDRESS:-127.0.0.1}
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+    healthcheck:
+      test: [CMD, wait-for-it, "0.0.0.0:8080"]
+      interval: 2s
+      timeout: 30s
+      retries: 30
+
+  websocket:
+    <<: [*custom_image, *sites_volume, *after_migration]
+    command: [node, /home/frappe/frappe-bench/apps/frappe/socketio.js]
+    healthcheck:
+      test: [CMD, wait-for-it, "0.0.0.0:9000"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+
+  queue-default:
+    <<: [*custom_image, *sites_volume, *after_migration, *wait_redis_queue]
+    command: [bench, worker, --queue, default]
+
+  queue-short:
+    <<: [*custom_image, *sites_volume, *after_migration, *wait_redis_queue]
+    command: [bench, worker, --queue, short]
+
+  queue-long:
+    <<: [*custom_image, *sites_volume, *after_migration, *wait_redis_queue]
+    command: [bench, worker, --queue, long]
+
+  scheduler:
+    <<: [*custom_image, *sites_volume, *after_migration, *wait_redis_queue]
+    command: [bench, schedule]
+
+  configurator:
+    <<: [*custom_image, *sites_volume]
+    deploy:
+      replicas: ${CONFIGURE:-0}
+      restart_policy:
+        condition: none
+    entrypoint: [bash, -c]
+    command:
+      - >
+        [[ $${REGENERATE_APPS_TXT} == "1" ]] && ls -1 apps > sites/apps.txt;
+        [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".db_host // empty"` ]] && exit 0;
+        bench set-config -g db_host $$DB_HOST;
+        bench set-config -gp db_port $$DB_PORT;
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE";
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE";
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE";
+        bench set-config -gp socketio_port $$SOCKETIO_PORT;
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-3306}
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: "9000"
+      REGENERATE_APPS_TXT: ${REGENERATE_APPS_TXT:-0}
+
+  create-site:
+    <<: [*custom_image, *sites_volume]
+    deploy:
+      replicas: ${CREATE_SITE:-0}
+      restart_policy:
+        condition: none
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+        required: true
+      db:
+        condition: service_healthy
+        required: true
+    entrypoint: [bash, -c]
+    command:
+      - >
+        wait-for-it -t 120 $$DB_HOST:$$DB_PORT;
+        wait-for-it -t 120 redis-cache:6379;
+        wait-for-it -t 120 redis-queue:6379;
+        export start=`date +%s`;
+        until [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".db_host // empty"` ]] && \
+          [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".redis_cache // empty"` ]] && \
+          [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".redis_queue // empty"` ]];
+        do
+          echo "Waiting for sites/common_site_config.json to be created";
+          sleep 5;
+          if (( `date +%s`-start > 120 )); then
+            echo "could not find sites/common_site_config.json with required keys";
+            exit 1;
+          fi;
+        done;
+        echo "sites/common_site_config.json found";
+        [[ -d "sites/$${SITE_NAME}" ]] && echo "$${SITE_NAME} already exists" && exit 0;
+        bench new-site --mariadb-user-host-login-scope='%'
+        --admin-password=$${ADMIN_PASSWORD}
+        --db-root-username=root --db-root-password=$${DB_ROOT_PASSWORD}
+        $${INSTALL_APP_ARGS} $${SITE_NAME} &&
+        bench --site $${SITE_NAME} execute frappe.db.set_single_value
+        --args '["Print Settings", "pdf_generator", "PlutoPrint"]';
+    environment:
+      SITE_NAME: ${SITE_NAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      INSTALL_APP_ARGS: ${INSTALL_APP_ARGS:---install-app erpnext --install-app education}
+
+  # Runs on every deploy (MIGRATE=0 skips it). Compose removes the old app containers
+  # first, and the app services start only after this exits successfully.
+  migration:
+    <<: [*custom_image, *sites_volume]
+    deploy:
+      replicas: ${MIGRATE:-1}
+      restart_policy:
+        condition: none
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+        required: true
+      create-site:
+        condition: service_completed_successfully
+        required: true
+      db:
+        condition: service_healthy
+        required: true
+      redis-cache:
+        condition: service_healthy
+        required: true
+      redis-queue:
+        condition: service_healthy
+        required: true
+    entrypoint: [bash, -c]
+    command:
+      - >
+        if [ -z "$$(find sites -mindepth 2 -maxdepth 2 -name site_config.json)" ]; then
+          echo "No sites yet, skipping migrate"; exit 0;
+        fi;
+        bench --site all migrate
+
+  # Works on 10.6 and 11.8. MARIADB_AUTO_UPGRADE runs mariadb-upgrade when the data
+  # dir is from an older version. 11.8 turns innodb_snapshot_isolation on by default;
+  # frappe_docker turns it off for Frappe.
+  db:
+    image: mariadb:${MARIADB_VERSION:-11.8}
+    deploy:
+      replicas: ${ENABLE_DB:-0}
+      restart_policy:
+        condition: always
+    healthcheck:
+      test: mariadb-admin ping -h localhost -uroot --password=${DB_ROOT_PASSWORD}
+      interval: 1s
+      retries: 20
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+      MARIADB_AUTO_UPGRADE: 1
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis-cache:
+    image: redis:${REDIS_VERSION:-8.6}-alpine
+    deploy:
+      restart_policy:
+        condition: always
+    volumes:
+      - redis-cache-data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+
+  redis-queue:
+    image: redis:${REDIS_VERSION:-8.6}-alpine
+    deploy:
+      restart_policy:
+        condition: always
+    volumes:
+      - redis-queue-data:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  db-data:
+  redis-cache-data:
+  redis-queue-data:
+  redis-socketio-data:
+  sites:
+    driver_opts:
+      type: "${SITE_VOLUME_TYPE}"
+      o: "${SITE_VOLUME_OPTS}"
+      device: "${SITE_VOLUME_DEV}"
