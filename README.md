@@ -85,4 +85,4 @@ student/guardian portal (`/edu-portal`) because it holds every role.
 
 ## License
 
-MIT. Frappe, ERPNext and Education keep their own licenses (MIT / GPL-3.0).
+MIT + NO CLAUDE License (MITNC-1.0), see [LICENSE](LICENSE). Frappe, ERPNext and Education keep their own licenses (MIT / GPL-3.0).

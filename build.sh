@@ -57,7 +57,7 @@ DOCKER_BUILDKIT=1 docker build \
   --secret=id=apps_json,src="$PWD/$APPS_JSON" \
   --label=org.opencontainers.image.source="$IMAGE_SOURCE" \
   --label=org.opencontainers.image.description="ERPNext v16 + Frappe Education" \
-  --label=org.opencontainers.image.licenses=MIT \
+  --label=org.opencontainers.image.licenses=LicenseRef-MITNC-1.0 \
   --tag="$IMAGE" \
   --file=Containerfile \
   frappe_docker
